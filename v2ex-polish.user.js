@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         V2EX Polish - 体验更现代化的 V2EX
 // @namespace    https://v2p.leoku.dev
-// @version      2.5.18
+// @version      2.5.19
 // @description  为 V2EX 带来现代化界面、楼中楼回复、主题预览、用户标签与每日签到，让浏览更清爽、交流更高效。
 // @author       LeoKu
 // @license      MIT
@@ -13279,6 +13279,9 @@ init_theme_state();
 			message: "页面未响应签到请求"
 		};
 	}
+	function getTabOrigin(tab) {
+		return new URL(tab.url).origin;
+	}
 	/**
 	* 复用已打开的标签页。
 	*
@@ -13286,11 +13289,17 @@ init_theme_state();
 	* 避免同一个领取请求被重复提交。
 	*/
 	function createExistingTabSession(tabs) {
+		let origin = getTabOrigin(tabs[0]);
 		return {
+			get origin() {
+				return origin;
+			},
 			async fetch(path) {
 				for (const tab of tabs) {
-					const response = toPageFetchResponse(await sendFetchMessage(tab.id, path, false));
-					if (response) return response;
+					const sent = await sendFetchMessage(tab.id, path, false);
+					if (sent.kind === "unavailable") continue;
+					origin = getTabOrigin(tab);
+					return toPageFetchResponse(sent);
 				}
 			},
 			async close() {}
@@ -13301,12 +13310,12 @@ init_theme_state();
 	*
 	* 只在没有可用标签页、且后台请求无法确认领取结果时使用，尽量减少可见打扰。
 	*/
-	async function openCheckInTemporaryTabSession() {
+	async function openCheckInTemporaryTabSession(origin = "https://www.v2ex.com") {
 		if (typeof chrome === "undefined" || !chrome.tabs?.create) return;
 		let tabId;
 		try {
 			tabId = (await chrome.tabs.create({
-				url: missionUrl,
+				url: `${origin}/mission/daily`,
 				active: false
 			})).id;
 		} catch {
@@ -13315,6 +13324,7 @@ init_theme_state();
 		if (tabId === void 0) return;
 		const openedTabId = tabId;
 		return {
+			origin,
 			async fetch(path) {
 				return toPageFetchResponse(await sendFetchMessage(openedTabId, path, true)) ?? {
 					ok: false,
@@ -13350,13 +13360,14 @@ init_theme_state();
 			} : { kind: "no-response" };
 		}
 	}
-	var pageFetchTimeout, tabReadyTimeout, tabReadyRetryDelay, missionUrl, trustedHosts;
+	var pageFetchTimeout, tabReadyTimeout, tabReadyRetryDelay, excludedHosts, trustedHosts;
 	var init_check_in_page_fetch$1 = __esmMin((() => {
+		init_constants();
 		pageFetchTimeout = 2e4;
 		tabReadyTimeout = 15e3;
 		tabReadyRetryDelay = 300;
-		missionUrl = `${"https://www.v2ex.com"}/mission/daily`;
-		trustedHosts = /* @__PURE__ */ new Set(["v2ex.com", "www.v2ex.com"]);
+		excludedHosts = /* @__PURE__ */ new Set(["s.v2ex.com", "staging.v2ex.com"]);
+		trustedHosts = new Set(V2EX_DOMAINS.filter((domain) => !excludedHosts.has(domain)));
 	}));
 
 //#endregion
@@ -13735,13 +13746,13 @@ init_theme_state();
 //#endregion
 //#region src/background/daily-check-in.ts
 /** 后台直接请求签到接口，没有可用的页面上下文时使用。 */
-	async function fetchCheckInDirect(path) {
+	async function fetchCheckInDirect(path, origin) {
 		const controller = new AbortController();
 		const timeoutId = setTimeout(() => controller.abort(), checkInTimeout);
 		try {
-			const res = await fetch(`${"https://www.v2ex.com"}${path}`, {
+			const res = await fetch(`${origin}${path}`, {
 				headers: {
-					Referer: `${"https://www.v2ex.com"}/mission/daily`,
+					Referer: `${origin}/mission/daily`,
 					Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
 				},
 				credentials: "include",
@@ -13759,21 +13770,25 @@ init_theme_state();
 			clearTimeout(timeoutId);
 		}
 	}
+	/** 页面请求在收到响应前失败，换通道重发不会造成重复提交。 */
+	function isTransientPageFailure(result) {
+		return !result.ok && (result.code === "network" || result.code === "timeout");
+	}
 	/**
 	* 请求签到接口。
 	*
 	* 浏览器扩展优先通过页面会话通道发送请求，让领取凭证与页面会话保持一致；
 	* 页面通道不可用时回退到后台请求。
 	*/
-	async function requestCheckInResource(path, session) {
+	async function requestCheckInResource(path, session, origin, options = {}) {
 		if (session) {
 			const pageResult = await session.fetch(path);
-			if (pageResult) return pageResult;
+			if (pageResult && !(options.retryDirectOnTransientFailure && isTransientPageFailure(pageResult))) return pageResult;
 		}
 		try {
 			return {
 				ok: true,
-				response: await fetchCheckInDirect(path)
+				response: await fetchCheckInDirect(path, session?.origin ?? origin)
 			};
 		} catch (error) {
 			const { code, message } = getErrorInfo(error);
@@ -13853,8 +13868,8 @@ init_theme_state();
 		return delayMs;
 	}
 	/** 请求签到页并读取 HTML。 */
-	async function fetchDailyPage(session) {
-		const fetched = await requestCheckInResource("/mission/daily", session);
+	async function fetchDailyPage(session, origin) {
+		const fetched = await requestCheckInResource("/mission/daily", session, origin, { retryDirectOnTransientFailure: true });
 		if (!fetched.ok) return {
 			ok: false,
 			result: fail(fetched.code, "request-page", `无法访问 V2EX：${fetched.message}`)
@@ -13876,8 +13891,8 @@ init_theme_state();
 		};
 	}
 	/** 发起一次领取请求，并根据结果页判断是否真正到账。 */
-	async function redeemReward(path, session) {
-		const fetched = await requestCheckInResource(path, session);
+	async function redeemReward(path, session, origin) {
+		const fetched = await requestCheckInResource(path, session, origin);
 		if (!fetched.ok) return {
 			result: fail(fetched.code, "redeem", `领取请求失败：${fetched.message}`),
 			needsReclick: false
@@ -13904,8 +13919,8 @@ init_theme_state();
 	/**
 	* 请求签到页面并完成领取。
 	*/
-	async function requestCheckInInner(session) {
-		const page = await fetchDailyPage(session);
+	async function requestCheckInInner(session, origin) {
+		const page = await fetchDailyPage(session, origin);
 		if (!page.ok) return page.result;
 		const parsed = parseCheckInPage(page.text, page.meta.finalUrlPath);
 		if (parsed.type === "already") return {
@@ -13916,17 +13931,17 @@ init_theme_state();
 		if (parsed.type === "unauthenticated") return fail("unauthenticated", "parse-page", "未登录或登录状态已失效", page.meta);
 		if (parsed.type === "challenge") return fail("challenge", "parse-page", CHECK_IN_CHALLENGE_COPY.failureReason, page.meta);
 		if (parsed.type === "unknown") return fail("unexpected-page", "parse-page", "签到页面无法识别，V2EX 可能已改版", page.meta);
-		let outcome = await redeemReward(parsed.path, session);
+		let outcome = await redeemReward(parsed.path, session, origin);
 		if (outcome.needsReclick) {
-			const refreshed = await fetchDailyPage(session);
+			const refreshed = await fetchDailyPage(session, origin);
 			if (refreshed.ok) {
 				const next = parseCheckInPage(refreshed.text, refreshed.meta.finalUrlPath);
-				if (next.type === "redeem") outcome = await redeemReward(next.path, session);
+				if (next.type === "redeem") outcome = await redeemReward(next.path, session, origin);
 			}
 		}
 		if (outcome.result.status === "success") return outcome.result;
 		if (!(outcome.result.code === "redeem-failed" || outcome.result.code === "network" || outcome.result.code === "timeout")) return outcome.result;
-		const verify = await fetchDailyPage(session);
+		const verify = await fetchDailyPage(session, origin);
 		if (verify.ok) {
 			const verified = parseCheckInPage(verify.text, verify.meta.finalUrlPath);
 			if (verified.type === "already") return {
@@ -13947,9 +13962,9 @@ init_theme_state();
 		return result.status === "failed" && (result.code === "redeem-failed" || result.code === "unexpected-page");
 	}
 	/** 在页面通道上执行一次完整签到，并确保释放标签页资源。 */
-	async function runWithPageSession(session) {
+	async function runWithPageSession(session, origin) {
 		try {
-			return await requestCheckInInner(session);
+			return await requestCheckInInner(session, origin);
 		} finally {
 			await session?.close();
 		}
@@ -13959,10 +13974,11 @@ init_theme_state();
 		const startedAt = Date.now();
 		const isExtension = getRuntime().isBrowserExtension;
 		const pageSession = isExtension ? await openCheckInPageSession() : void 0;
-		let result = await runWithPageSession(pageSession);
+		const origin = pageSession?.origin ?? "https://www.v2ex.com";
+		let result = await runWithPageSession(pageSession, origin);
 		if (isExtension && !pageSession && shouldRetryInTemporaryTab(result)) {
-			const temporarySession = await openCheckInTemporaryTabSession();
-			if (temporarySession) result = await runWithPageSession(temporarySession);
+			const temporarySession = await openCheckInTemporaryTabSession(origin);
+			if (temporarySession) result = await runWithPageSession(temporarySession, origin);
 		}
 		return {
 			...result,
