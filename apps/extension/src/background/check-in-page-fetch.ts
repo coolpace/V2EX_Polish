@@ -1,4 +1,4 @@
-import { MessageKey, V2EX } from '../constants'
+import { MessageKey, V2EX, V2EX_DOMAINS } from '../constants'
 import type { CheckInPageFetchResponse } from '../types'
 
 /** 等待页面响应的上限；页面内部的请求超时更短，正常情况下会先返回结果。 */
@@ -9,25 +9,29 @@ const tabReadyTimeout = 15 * 1000
 
 const tabReadyRetryDelay = 300
 
-const missionUrl = `${V2EX.Origin}/mission/daily`
-
 /**
  * 只借用正式站点标签页。
  *
- * 镜像、短链（s）、测试服（staging）等域名可能指向不同环境，混用会拿到
- * 不一致的会话或误判签到结果，这些标签页会被直接跳过。
+ * 短链（s）与测试服（staging）可能指向不同环境，混用会拿到不一致的会话
+ * 或误判签到结果，这些标签页会被直接跳过；其余官方域名跟随标签页所在
+ * 站点发送请求，兼容只放行部分 V2EX 域名的代理规则。
  */
-const trustedHosts = new Set(['v2ex.com', 'www.v2ex.com'])
+const excludedHosts = new Set(['s.v2ex.com', 'staging.v2ex.com'])
+const trustedHosts = new Set(
+  V2EX_DOMAINS.filter((domain) => !excludedHosts.has(domain)),
+)
 
 /** 一次签到流程内复用的页面请求通道。 */
 export interface CheckInPageSession {
+  /** 页面所在站点源，供回退请求与临时标签页保持同一站点。 */
+  readonly origin: string
   /** 由页面代发请求；返回 undefined 表示请求未送达任何标签页，可安全回退。 */
   fetch: (path: string) => Promise<CheckInPageFetchResponse | undefined>
   /** 释放临时标签页等资源。 */
   close: () => Promise<void>
 }
 
-type UsableTab = chrome.tabs.Tab & { id: number }
+type UsableTab = chrome.tabs.Tab & { id: number, url: string }
 
 /**
  * 单次消息发送的结果。
@@ -168,6 +172,10 @@ function toPageFetchResponse(result: SendResult): CheckInPageFetchResponse | und
   return undefined
 }
 
+function getTabOrigin(tab: UsableTab): string {
+  return new URL(tab.url).origin
+}
+
 /**
  * 复用已打开的标签页。
  *
@@ -175,14 +183,23 @@ function toPageFetchResponse(result: SendResult): CheckInPageFetchResponse | und
  * 避免同一个领取请求被重复提交。
  */
 function createExistingTabSession(tabs: UsableTab[]): CheckInPageSession {
+  let origin = getTabOrigin(tabs[0])
+
   return {
+    get origin() {
+      return origin
+    },
     async fetch(path) {
       for (const tab of tabs) {
-        const response = toPageFetchResponse(await sendFetchMessage(tab.id, path, false))
+        const sent = await sendFetchMessage(tab.id, path, false)
 
-        if (response) {
-          return response
+        if (sent.kind === 'unavailable') {
+          continue
         }
+
+        origin = getTabOrigin(tab)
+
+        return toPageFetchResponse(sent)
       }
 
       return undefined
@@ -198,7 +215,9 @@ function createExistingTabSession(tabs: UsableTab[]): CheckInPageSession {
  *
  * 只在没有可用标签页、且后台请求无法确认领取结果时使用，尽量减少可见打扰。
  */
-export async function openCheckInTemporaryTabSession(): Promise<CheckInPageSession | undefined> {
+export async function openCheckInTemporaryTabSession(
+  origin: string = V2EX.Origin,
+): Promise<CheckInPageSession | undefined> {
   if (typeof chrome === 'undefined' || !chrome.tabs?.create) {
     return undefined
   }
@@ -206,7 +225,7 @@ export async function openCheckInTemporaryTabSession(): Promise<CheckInPageSessi
   let tabId: number | undefined
 
   try {
-    const tab = await chrome.tabs.create({ url: missionUrl, active: false })
+    const tab = await chrome.tabs.create({ url: `${origin}/mission/daily`, active: false })
     tabId = tab.id
   }
   catch {
@@ -220,6 +239,7 @@ export async function openCheckInTemporaryTabSession(): Promise<CheckInPageSessi
   const openedTabId = tabId
 
   return {
+    origin,
     async fetch(path) {
       const response = toPageFetchResponse(await sendFetchMessage(openedTabId, path, true))
 

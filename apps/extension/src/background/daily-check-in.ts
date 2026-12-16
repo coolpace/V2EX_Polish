@@ -50,14 +50,17 @@ export function isCheckInInFlight(): boolean {
 }
 
 /** 后台直接请求签到接口，没有可用的页面上下文时使用。 */
-async function fetchCheckInDirect(path: string): Promise<CheckInHttpResponse> {
+async function fetchCheckInDirect(
+  path: string,
+  origin: string,
+): Promise<CheckInHttpResponse> {
   const controller = new AbortController()
   const timeoutId = setTimeout(() => controller.abort(), checkInTimeout)
 
   try {
-    const res = await fetch(`${V2EX.Origin}${path}`, {
+    const res = await fetch(`${origin}${path}`, {
       headers: {
-        Referer: `${V2EX.Origin}/mission/daily`,
+        Referer: `${origin}/mission/daily`,
         // 与页面导航保持一致，降低被 Cloudflare 判定为可疑请求的概率。
         Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
       },
@@ -84,6 +87,11 @@ type CheckInResourceResult
   = | { ok: true, response: CheckInHttpResponse }
     | { ok: false, code: 'timeout' | 'network', message: string }
 
+/** 页面请求在收到响应前失败，换通道重发不会造成重复提交。 */
+function isTransientPageFailure(result: CheckInResourceResult): boolean {
+  return !result.ok && (result.code === 'network' || result.code === 'timeout')
+}
+
 /**
  * 请求签到接口。
  *
@@ -93,17 +101,25 @@ type CheckInResourceResult
 async function requestCheckInResource(
   path: string,
   session: CheckInPageSession | undefined,
+  origin: string,
+  options: { retryDirectOnTransientFailure?: boolean } = {},
 ): Promise<CheckInResourceResult> {
   if (session) {
     const pageResult = await session.fetch(path)
 
-    if (pageResult) {
+    if (
+      pageResult
+      && !(options.retryDirectOnTransientFailure && isTransientPageFailure(pageResult))
+    ) {
       return pageResult
     }
   }
 
   try {
-    return { ok: true, response: await fetchCheckInDirect(path) }
+    return {
+      ok: true,
+      response: await fetchCheckInDirect(path, session?.origin ?? origin),
+    }
   }
   catch (error) {
     const { code, message } = getErrorInfo(error)
@@ -207,8 +223,13 @@ type DailyPageOutcome
     | { ok: false, result: CheckInResult }
 
 /** 请求签到页并读取 HTML。 */
-async function fetchDailyPage(session: CheckInPageSession | undefined): Promise<DailyPageOutcome> {
-  const fetched = await requestCheckInResource('/mission/daily', session)
+async function fetchDailyPage(
+  session: CheckInPageSession | undefined,
+  origin: string,
+): Promise<DailyPageOutcome> {
+  const fetched = await requestCheckInResource('/mission/daily', session, origin, {
+    retryDirectOnTransientFailure: true,
+  })
 
   if (!fetched.ok) {
     return {
@@ -253,8 +274,9 @@ type RedeemOutcome = {
 async function redeemReward(
   path: string,
   session: CheckInPageSession | undefined,
+  origin: string,
 ): Promise<RedeemOutcome> {
-  const fetched = await requestCheckInResource(path, session)
+  const fetched = await requestCheckInResource(path, session, origin)
 
   if (!fetched.ok) {
     return {
@@ -296,8 +318,9 @@ async function redeemReward(
  */
 async function requestCheckInInner(
   session: CheckInPageSession | undefined,
+  origin: string,
 ): Promise<CheckInResult> {
-  const page = await fetchDailyPage(session)
+  const page = await fetchDailyPage(session, origin)
 
   if (!page.ok) {
     return page.result
@@ -321,17 +344,17 @@ async function requestCheckInInner(
     return fail('unexpected-page', 'parse-page', '签到页面无法识别，V2EX 可能已改版', page.meta)
   }
 
-  let outcome = await redeemReward(parsed.path, session)
+  let outcome = await redeemReward(parsed.path, session, origin)
 
   // V2EX 偶发要求「再点一次」才真正入账：重新打开签到页拿到新的入口后再领一次。
   if (outcome.needsReclick) {
-    const refreshed = await fetchDailyPage(session)
+    const refreshed = await fetchDailyPage(session, origin)
 
     if (refreshed.ok) {
       const next = parseCheckInPage(refreshed.text, refreshed.meta.finalUrlPath)
 
       if (next.type === 'redeem') {
-        outcome = await redeemReward(next.path, session)
+        outcome = await redeemReward(next.path, session, origin)
       }
     }
   }
@@ -350,7 +373,7 @@ async function requestCheckInInner(
   }
 
   // 领取结果不明确时以签到页实际状态为准，避免站点省略提示文案导致误报失败。
-  const verify = await fetchDailyPage(session)
+  const verify = await fetchDailyPage(session, origin)
 
   if (verify.ok) {
     const verified = parseCheckInPage(verify.text, verify.meta.finalUrlPath)
@@ -383,9 +406,10 @@ export function shouldRetryInTemporaryTab(result: CheckInResult): boolean {
 /** 在页面通道上执行一次完整签到，并确保释放标签页资源。 */
 async function runWithPageSession(
   session: CheckInPageSession | undefined,
+  origin: string,
 ): Promise<CheckInResult> {
   try {
-    return await requestCheckInInner(session)
+    return await requestCheckInInner(session, origin)
   }
   finally {
     await session?.close()
@@ -397,15 +421,16 @@ async function requestCheckIn(): Promise<CheckInResult> {
   const startedAt = Date.now()
   const isExtension = getRuntime().isBrowserExtension
   const pageSession = isExtension ? await openCheckInPageSession() : undefined
+  const origin = pageSession?.origin ?? V2EX.Origin
 
-  let result = await runWithPageSession(pageSession)
+  let result = await runWithPageSession(pageSession, origin)
 
   // 没有可用标签页且后台请求无法确认结果时，临时开一个后台标签页重试一次。
   if (isExtension && !pageSession && shouldRetryInTemporaryTab(result)) {
-    const temporarySession = await openCheckInTemporaryTabSession()
+    const temporarySession = await openCheckInTemporaryTabSession(origin)
 
     if (temporarySession) {
-      result = await runWithPageSession(temporarySession)
+      result = await runWithPageSession(temporarySession, origin)
     }
   }
 
